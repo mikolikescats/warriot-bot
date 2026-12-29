@@ -196,7 +196,8 @@ class ResponsiveCommandTree(app_commands.CommandTree):
             try:
                 await asyncio.sleep(1.2)
                 if not interaction.response.is_done() and not discord_requests_paused():
-                    await interaction.response.defer(thinking=True)
+                    private_root = str((getattr(interaction, "data", None) or {}).get("name", "")) in {"activity", "resolved", "staffdashboard", "botinfo", "bothelp", "highrankactivity"}
+                    await interaction.response.defer(thinking=True, ephemeral=private_root)
             except asyncio.CancelledError:
                 return
             except discord.InteractionResponded:
@@ -759,6 +760,8 @@ def fresh_default_data():
         "hiatuses": {},
         "membership_milestones": {},
         "activity_reminders": {},
+        "activity_cases": {},
+        "next_activity_case_id": 1,
         "last_activity_reminder_id": 0,
         "activity_tracking": {},
         "activity_tracking_backfill_complete": False,
@@ -768,6 +771,7 @@ def fresh_default_data():
         "weekly_activity_mod_report": None,
         "tupper_oc_activity": {},
         "tupper_oc_verified_inactive_through": {},
+        "tupper_oc_verified_window_days": {},
         "last_high_rank_activity_audit_date": None,
         "high_rank_activity_pending_report": None,
         "honour_tracker_message_id": None,
@@ -4852,7 +4856,7 @@ def generate_prophecy(report):
 async def run_moon_update():
     async with data_lock:
         snapshot = copy.deepcopy({key: value for key, value in data.items()
-                                  if key != "last_moon_snapshot"})
+                                  if key not in ("last_moon_snapshot", "activity_cases", "next_activity_case_id")})
         snapshot["last_moon_snapshot"] = None
         data["last_moon_snapshot"] = snapshot
 
@@ -9615,15 +9619,17 @@ async def on_resumed():
 
 @bot.event
 async def on_ready():
-    global _slash_commands_synced, _startup_boards_refreshed, _gateway_activity_coverage_since
+    global _slash_commands_synced, _startup_boards_refreshed, _gateway_activity_coverage_since, _case_gateway_since
+    _case_gateway_since = datetime.now(TZ)
     if _gateway_activity_coverage_since is None:
         _gateway_activity_coverage_since = datetime.now(TZ)
     print(f"Logged in as {bot.user}")
     _refresh_tupper_lookup_identity()
-    if data.get("tupper_scan_coverage_version") != 2:
+    if data.get("tupper_scan_coverage_version") != 3:
         async with data_lock:
             data["tupper_oc_verified_inactive_through"] = {}
-            data["tupper_scan_coverage_version"] = 2
+            data["tupper_oc_verified_window_days"] = {}
+            data["tupper_scan_coverage_version"] = 3
             await save_data_async(data)
 
     if not _slash_commands_synced and not discord_requests_paused():
@@ -9693,6 +9699,9 @@ async def on_ready():
 
     if not high_rank_activity_audit.is_running():
         high_rank_activity_audit.start()
+
+    if not activity_case_scheduler.is_running():
+        activity_case_scheduler.start()
 
     if not flush_activity_tracking.is_running():
         flush_activity_tracking.start()
@@ -9896,8 +9905,11 @@ async def revertmoon(interaction: discord.Interaction, confirm: str):
         current_moon = data.get("moon", "Unknown")
         snapshot_moon = snapshot.get("moon", "Unknown")
 
+        activity_keys = ("activity_cases", "next_activity_case_id", "activity_tracking", "activity_tracking_backfill_complete", "activity_tracking_backfill_completed_at", "activity_tracking_backfill_progress", "last_weekly_activity_audit_date", "weekly_activity_mod_report", "tupper_oc_activity", "tupper_oc_verified_inactive_through", "tupper_oc_verified_window_days", "tupper_scan_coverage_version", "last_high_rank_activity_audit_date", "high_rank_activity_pending_report", "activity_reminders", "last_activity_reminder_id")
+        retained_activity = {key: data[key] for key in activity_keys if key in data}
         data.clear()
         data.update(copy.deepcopy(snapshot))
+        data.update(retained_activity)
 
         # Keep a copy so you do not lose the ability to inspect/revert info immediately
         data["last_moon_snapshot"] = snapshot
@@ -10044,186 +10056,16 @@ async def advance_moon(interaction: discord.Interaction):
 # /BOTINFO
 # ─────────────────────────────
 
-@bot.tree.command(name="botinfo", description="View a full guide to all major bot commands")
-async def botinfo(interaction: discord.Interaction):
-    message = (
-        "📘 **ECHOSTONE MOUNTAIN BOT GUIDE** 📘\n\n"
+async def _cody_category_autocomplete(interaction: discord.Interaction, current: str):
+    needle = (current or "").casefold()
+    return [app_commands.Choice(name=c, value=c) for c in _cody_help_categories(interaction) if needle in c.casefold()][:25]
 
-        "🌙 **Moon / System Commands**\n"
-        "`/moon` — View the current moon, season, and clan status\n"
-        "`/moontest [Moon Number]` — Staff only. Preview what a future moon report would look like without saving changes\n"
-        "`/advancemoon` — Staff only. Manually advances one moon and posts the report\n"
-        "`/resetmoon` — Staff only. Resets moon count and adjusts living cat ages\n"
-        "`/weatherreport` — Manually post or view this week's weather report\n"
-        "`/setweather` — Staff only. Manually set custom weather\n"
-        "`/severeweather trigger` — Staff only. Trigger a custom event and choose primary/secondary groups, locations, modifiers, and duration\n"
-        "`/severeweather roll` — Staff only. Run the weekly severe-weather roll early\n"
-        "`/severeweather active` — View current severe-weather effects\n"
-        "`/severeweather modifier` — Check the severe-weather modifier for a territory/location\n"
-        "`/severeweather end` — Staff only. End an active event early\n"
-        "`/severeweather aurora` — Staff only. Trigger the Northern Lights and Spirit Veil\n"
-        "`/prophecy post` — Staff only. Post a custom prophecy or omen\n`/prophecy pause` — Staff only. Pause new monthly prophecy rolls and keep the active prophecy\n`/prophecy unpause` — Staff only. Resume new monthly prophecy rolls\n"
-        "`/revertmoon` — Staff only. Reverts to the saved state before the last moon advance\n\n"
 
-        "📜 **Leadership Timeline Commands**\n"
-        "`/timeline view [Clan]` — View the documented leadership history for one Clan or all four\n"
-        "`/timeline month [Month] [Year] [Clan]` — See who held each high rank during a specific month; undocumented positions show as Unknown\n"
-        "`/timeline cat [Cat]` — View one cat's documented leadership history; deceased cats also show a saved cause of death\n"
-        "`/timeline add` — Moderator+ only. Add a historical or ongoing Leader, Deputy, Medicine Cat, or Medicine Cat Apprentice term\n"
-        "`/timeline edit` — Moderator+ only. Correct an existing timeline entry\n"
-        "`/timeline remove` — Moderator+ only. Remove an incorrect timeline entry\n\n"
-
-        "📜 **Quest / Gathering Commands**\n"
-        "`/quest force` — Quest manager only. Clear and force-post replacement quests while keeping the monthly first-of-the-month schedule\n"
-        "`/quest progress` — View current monthly quest status, contributors, and exactly how much prey is still needed\n`/quest catch [Cat] [Prey]` — Record a hunting-quest catch; the OC's first contribution earns a Connection Token\n`/quest contribute [Cat(s)]` — Record one or more of your OCs as contributors to non-hunting monthly quests; separate multiple names with commas\n`/quest perks` — View all Connection Perks and token costs\n`/quest redeemperk [Cat] [Perk]` — Spend Connection Tokens on a permanent perk badge\n`/quest addtokens [Cat] [Amount] [Reason]` — Moderator+ only. Manually award Connection Tokens (for example, Cat of the Moon)\n`/quest removetokens [Cat] [Amount] [Reason]` — Moderator+ only. Manually remove Connection Tokens\n`/quest removeperk [Cat] [Perk] [Reason]` — Moderator+ only. Remove a redeemed perk; does not automatically refund tokens\n`/quest track [Cat] [Prey]` — Great Tracker perk: once per moon, choose a specific prey encounter\n`/quest complete [Clan]` — Staff only. Complete a quest and award success tokens to registered contributors\n`/quest role` — View the current optional role-specific quests\n`/quest rolecomplete [Cat] [Quest Number]` — Staff only. Complete role quest 1 or 2 with an eligible OC and award a random personal reward\n`/quest rolereroll [Quest Number]` — Staff only. Replace role quest 1 or 2\n`/quest usebonus [Cat] [Bonus]` — Staff only. Mark a saved one-use quest bonus as spent after the roll/activity\n`/resetquest [Clan/Outsider/All]` — Staff only. Replace one or all active quests/events while keeping the current due date\n"
-        "`/gatheringreport [ClanName]` — Generate a Clan-specific report including recent promotions, deaths, injuries, quest results, and major story changes\n"
-        "`Automatic Gatherings` — The full Gathering runs on the last Thursday; the Medicine Cat Gathering runs on the second Thursday. Votes open 7 days early and close after 3 days. Neither Gathering may be skipped two months in a row.\n"
-        "`/rollhelp` — Helps calculate whether an OC caught their prey using their roll, modifiers, and required hunting number\n\n"
-
-        "🐾 **General Member Commands**\n"
-        "`/catinfo [Name]` — View full details about a cat; Apprentices show their recorded training sessions\n"
-        "`/train add [Cat] [Scene Link] [Training Type]` — Record a completed training scene for your Apprentice OC (3 sessions required for Warrior assessment; no maximum)\n"
-        "`/myocs`, `/clanstatus`, `/whattodo` — Personal and Clan dashboards and RP ideas. `/bothelp` opens the interactive command directory.\n"
-        "`/train progress`, `/train history`, `/train ready` — Training details and assessment readiness; staff use `/train remove` and `/train assessment` for corrections and assessments.\n"
-        "`/oclist [User]` — Public OC list grouped by player, including each living OC's hunger\n"
-        "`/ocowner [Cat]` — Find which Discord user owns a specific OC\n"
-        "`/cats [Clan]` — View all cats by clan or all clans\n"
-        "`/clan [ClanName]` — View one clan roster\n"
-        "`/cattinder [Name] [Clan]` — Find age-appropriate romance options\n"
-        "`/question` — Random OC question prompt system\n"
-        "`/hunt` — In a designated territory channel, randomly find prey or a local threat using that location’s prey table; no location argument needed\n"
-        "`/needsmentor` — View apprentices and medicine cat apprentices who do not currently have mentors\n"
-        "`/upcomingceremonies [Clan]` — View eligible kits, apprentices, and elder candidates for all Clans or one Clan\n\n"
-
-        "📜 **Plot Commands**\n"
-        "`/plot member` — Add or update an existing cat on the plot roster\n"
-        "`/plot remove` — Remove a cat from the plot roster\n"
-        "`/plot roster` — Show all assigned Clan and Outsider plot members\n\n"
-        
-        "🍽️ **Feeding / Hunger Commands**\n"
-        "`/feed cat [Name]` — Feed an OC normal prey and raise their hunger level by 1\n"
-        "`/feed cat [Name] [Large Prey]` — Feed an OC large prey and raise their hunger level by 2\n"
-        "`/feed reset [Name]` — Staff only. Reset one OC's hunger back to Satisfied with a fresh timer\n"
-        "`/feed resetclan [Clan]` — Staff only. Reset every living cat in a Clan or Outsider group back to Satisfied with a fresh timer\n"
-        "`/feed hunger [Clan]` — Check which cats in a Clan are Starving, Hungry, or Satisfied\n"
-        "`/feast [Clan]` — Moderator+ only. Fill all Clan prey piles, or one chosen Clan, with 30–40 territory-appropriate feast prey and matching reaction emojis\n"
-        "`Automatic Activity Check` — Every Wednesday at 8 AM Toronto/Eastern time, CODY posts the full 30 / 60 / 90-day inactivity list only in the moderator channel and pings Moderators once; Hiatus and Watcher roles are exempt\n"
-        "`/highrankactivity check` — Moderator+ only. Re-scan the last 14 days of High/Mid Rank Tupperbox RP; also runs every Tuesday at 8 AM Toronto time\n"
-        "`/highrankactivity alias [OC Name] [Tupper Name]` — Moderator+ only. Save a copied Tupper display name (including emojis or fancy text) to an OC\n"
-        "`/highrankactivity aliases [OC Name]` — Moderator+ only. List saved Tupper aliases\n"
-        "`/highrankactivity removealias [OC Name] [Tupper Name]` — Moderator+ only. Remove a saved Tupper alias\n"
-        "Well Fed lasts 2 weeks before dropping to Full. Full lasts 2 weeks before dropping to Satisfied. Satisfied lasts 30 days before Hungry, and Hungry lasts 30 days before Starving.\n"
-        "Hunger affects hunting rolls: Starving -2, Hungry -1, Satisfied no change, Full +1, Well Fed +2.\n\n"
-
-        "🛠️ **Staff Cat Management**\n"
-        "`/cat add` — Add a new living cat\n"
-        "`/cat adddead` — Add a dead cat to records, with an optional cause of death\n"
-        "`/cat causeofdeath [Cat] [Cause]` — Staff only. Add, update, view, or clear a deceased cat's cause of death; saved causes appear on the leadership timeline\n"
-        "`/cat delete` — Permanently delete a cat\n"
-        "`/cat rename` — Rename a cat and update all references\n"
-        "`/cat rank` — Change rank manually\n"
-        "`/cat age` — Set exact age\n"
-        "`/cat markdead` — Mark a living cat as dead\n"
-        "`/changeclan` — Staff only. Move a cat to a different Clan or to/from Outsider\n"
-        "`/cat delayceremony` — Delay automatic rank-up ceremonies\n"
-        "`/cat tinderhide` — Hide/unhide a cat from Cat Tinder\n"
-        "`/freezecat` — Staff only. Freeze or unfreeze age, hunger, or both for one cat, indefinitely or for a set number of days\n"
-        "`/freezeuser [User]` — Staff only. Freeze or unfreeze age, hunger, or both for every living OC registered to one member\n"
-        "`/frozenlist` — Staff only. View all cats with active age or hunger freezes\n\n"
-        "`/cat clearhistorymoon` — Delete cat history entries from a specific moon\n\n"
-
-        "🐾 **NPC Commands**\n"
-        "`/npc add` — Staff only. Add a new living NPC cat that appears on Clan/Outsider rosters\n"
-        "`/npc adddead` — Staff only. Add an NPC who is already deceased and choose StarClan, Dark Forest, or Unknown Residence\n"
-        "`/allegiance addnpc [Cat]` — Staff only. Add an NPC to Allegiances without a player mention or character-sheet link\n"
-        "`/npc convert` — Staff only. Change an existing cat into an NPC\n"
-        "`/npc markdead` — Staff only. Mark a living NPC dead and choose their afterlife\n"
-        "NPCs age every moon and can use normal rank, rename, relationship, and death records, but their hunger does not decay.\n\n"
-
-        "🌫️ **Outsider Group Commands**\n"
-        "`/outsidergroup add [Name]` — Staff only. Add a persistent Outsider group\n"
-        "`/outsidergroup assign [Cat] [Group]` — Staff only. Assign or move an existing Outsider to a saved group\n"
-        "`/outsidergroup change [Cat] [Group]` — Staff only. Move an Outsider from one group to another\n"
-        "`/outsidergroup rename [Group] [New Name]` — Staff only. Rename a group and automatically update every cat in it\n"
-        "`/outsidergroup delete [Group]` — Staff only. Delete a group; cats in it become unaffiliated\n"
-        "`/outsidergroup list` — View all available Outsider groups\n\n"
-
-        "📚 **Allegiance Commands**\n"
-        "`/allegiance add [Cat] [User] [Character Sheet]` — Staff only. Link an existing tracker cat to their player and sheet; the bot places them in the correct living/deceased allegiance section automatically\n"
-        "`/allegiance remove [Cat]` — Staff only. Remove a cat from the automated allegiance boards without deleting their tracker record\n"
-        "`/allegiance refresh` — Staff only. Rebuild all 4 Clan, Outsider, and deceased allegiance channels from the current tracker\n"
-        "Player can be entered by Discord display name or username; no User ID is required.\n\n"
-
-        "🏅 **Honour Role Commands**\n"
-        "`/honour role [Cat] [Role]` — Staff only. Name an eligible Warrior or Apprentice to a Clan Honour Role\n"
-        "`/honour remove [Cat]` — Staff only. Remove a cat's current Honour Role and reopen the position\n"
-        "`/honour tracker` — Staff only. Refresh the single Honour Role availability tracker message\n\n"
-
-        "♾️ **Permanent Condition Commands**\n"
-        "`/condition add [Cat] [Status]` — Staff only. Add a permanent status such as Blind, Wobbly, Paralyzed, or Has ADHD\n"
-        "`/condition remove [Cat] [Status]` — Staff only. Remove one permanent status\n"
-        "`/condition clear [Cat]` — Staff only. Remove every permanent status from a cat\n\n"
-
-        "🩹 **Staff Injury Commands**\n"
-        "`/injury add` — Add an injury or illness\n"
-        "`/injury remove` — Remove or resolve injury\n"
-        "`/injury severity` — Override injury severity\n"
-        "`/injury moon` — Change injury moon\n\n"
-
-        "🎓 **Staff Mentor Commands**\n"
-        "`/mentor assign` — Assign a mentor to an apprentice\n"
-        "`/mentor previous` — Add previous mentor history\n\n"
-
-        "💕 **Staff Relationship Commands**\n"
-        "`/relationship mate` — Make two cats mates\n"
-        "`/relationship breakup` — Break mates into ex-mates\n"
-        "`/relationship family` — Add family relations\n"
-        "`/relationship remove` — Remove a specific relationship\n"
-        "`/relationship clearhistory` — Remove relationship history between two cats\n"
-        "`/relationship removeall` — Remove all relationships from one cat\n\n"
-
-        "🍼 **Litter Command**\n"
-        "`/addlitter` — Record kits born to a mother and connect family automatically\n\n"
-        "🌙 **Hiatus Commands**\n"
-        "`/hiatus add [user_id] [days]` — Staff only. Add a hiatus, remove Member, and add the Hiatus role\n"
-        "`/hiatus edit [user_id] [days]` — Staff only. Change how long a current hiatus lasts from today\n"
-        "`/hiatus end [user_id]` — Staff only. Manually remove someone from hiatus, restore Member, and remove Hiatus\n"
-        "`/hiatus all` — Staff only. View everyone currently on hiatus and how many days remain\n\n"
-
-        "💭 **OC Question System**\n"
-        "• `/question` works in any channel\n"
-        "• Maximum 2 uses per Toronto calendar day\n"
-        "• Pulls randomly from your massive OC question list\n"
-        "• Prevents repeats until all questions are used\n"
-        "• Includes personality prompts, silly hypotheticals, and “most likely to” questions\n\n"
-
-        "📌 **Important Notes**\n"
-        "• Most staff commands only work in the designated bot command channel\n"
-        "• Quests automatically post on the 1st of every month at 9 AM, with reminders at 14 days, 7 days, and 3 days remaining\n"
-        "• Normal weather updates post weekly\n"
-        "• Severe weather rolls automatically every Monday at 4 PM Toronto time unless staff already triggered/rolled an event that week\n"
-        "• Each Clan or populated Outsider group has a 20% weekly disaster chance, primary disasters are limited to once per calendar month, and there cannot be two fully quiet severe-weather weeks in a row\n"
-        "• Moon progression is monthly unless manually advanced\n"
-        "• Dead cats cannot be mentored, injured, or appear in Cat Tinder\n"
-        "• Cat Tinder excludes dead cats, mates, exes, mentors, family, and hidden cats\n"
-        "• Once all OC questions are used, the question list resets automatically\n"
-        "• `/catinfo` is your best debugging tool for checking records\n\n"
-
-        "🌟 Tip: If records seem broken, check `/catinfo` first before editing anything."
-    )
-
-    await safe_defer(interaction,ephemeral=True)
-
-    max_length = 1900
-    while message:
-        chunk = message[:max_length]
-        split_at = chunk.rfind("\n")
-
-        if split_at == -1 or len(message) <= max_length:
-            split_at = len(chunk)
-
-        await interaction.followup.send(message[:split_at], ephemeral=True)
-        message = message[split_at:].lstrip()
+@bot.tree.command(name="botinfo", description="Browse CODY's guide by topic")
+@app_commands.describe(category="Choose a topic, or leave blank for the interactive menu")
+@app_commands.autocomplete(category=_cody_category_autocomplete)
+async def botinfo(interaction: discord.Interaction, category: str = None):
+    await _cody_open_help(interaction, category)
 
 # ─────────────────────────────
 # CLEANED STAFF COMMAND GROUPS
@@ -17724,7 +17566,7 @@ def _record_tupper_oc_activity(message, *, now_cutoff=None, resolved_key=None):
     return True
 
 
-async def _scan_high_rank_messageable(channel, cutoff, wanted_keys, results, lookup=None, *, foreground=False, progress=None):
+async def _scan_high_rank_messageable(channel, cutoff, wanted_keys, results, lookup=None, *, foreground=False, progress=None, cutoffs=None):
     """Bounded pages, resumable cursor; never treat a failed read as inactivity."""
     cursors = progress["cursors"] if progress is not None else {}
     before = discord.Object(id=cursors[channel.id]) if channel.id in cursors else None
@@ -17743,7 +17585,7 @@ async def _scan_high_rank_messageable(channel, cutoff, wanted_keys, results, loo
                 if key not in wanted_keys:
                     continue
                 when = _activity_parse_datetime(getattr(message, "created_at", None))
-                if when is None or when < cutoff:
+                if when is None or when < (cutoffs or {}).get(key, cutoff):
                     continue
                 previous = results.get(key)
                 if previous is None or when > previous[0]:
@@ -17770,7 +17612,7 @@ def _recent_activity_possible(channel, cutoff):
         return True
 
 
-async def _scan_high_rank_history(guild, cutoff, wanted_keys, *, foreground=False):
+async def _scan_high_rank_history(guild, cutoff, wanted_keys, *, foreground=False, cutoffs=None):
     """Resume unfinished channels and archive parents across automatic retries.
 
     The live gateway covers messages arriving after already-scanned channels.
@@ -17790,11 +17632,12 @@ async def _scan_high_rank_history(guild, cutoff, wanted_keys, *, foreground=Fals
         if (not progress or progress["generation"] != _gateway_activity_generation
                 or progress["identity"] != _tupper_identity
                 or progress["cutoff"] > cutoff
+                or any((cutoffs or {}).get(k, cutoff) < progress.get("cutoffs", {}).get(k, progress["cutoff"]) for k in wanted_keys)
                 or not wanted_keys.issubset(progress["wanted"])
-                or any(when < cutoff for key, (when, _) in progress["latest"].items() if key in wanted_keys)
+                or any(when < (cutoffs or {}).get(key, cutoff) for key, (when, _) in progress["latest"].items() if key in wanted_keys)
                 or now - progress["started"] > timedelta(hours=4)):
             progress = {"generation": _gateway_activity_generation, "identity": _tupper_identity,
-                        "cutoff": cutoff, "started": now, "wanted": set(wanted_keys),
+                        "cutoff": cutoff, "cutoffs": dict(cutoffs or {}), "started": now, "wanted": set(wanted_keys),
                         "latest": {}, "scanned": set(), "archives": set(), "cursors": {},
                         "active_threads": None}
             _high_rank_scan_progress = progress
@@ -17810,10 +17653,11 @@ async def _scan_high_rank_history(guild, cutoff, wanted_keys, *, foreground=Fals
 
         async def scan(channel):
             check_valid()
-            if channel.id in scanned or not callable(getattr(channel, "history", None)):
+            if (channel.id in scanned or not callable(getattr(channel, "history", None))
+                    or channel.id == ACTIVITY_CASE_CHANNEL_ID or getattr(channel, "parent_id", None) == ACTIVITY_CASE_CHANNEL_ID):
                 return
             await _scan_high_rank_messageable(channel, progress["cutoff"], wanted_keys,
-                                            latest, lookup, foreground=foreground, progress=progress)
+                                            latest, lookup, foreground=foreground, progress=progress, cutoffs=cutoffs)
             check_valid()
             scanned.add(channel.id)
 
@@ -17872,18 +17716,18 @@ async def _scan_high_rank_history(guild, cutoff, wanted_keys, *, foreground=Fals
         check_valid()
         # Keep only sightings in the current window. The checkpoint is consumed.
         result = {key: (when, url) for key, (when, url) in latest.items()
-                  if key in wanted_keys and when >= cutoff}
+                  if key in wanted_keys and when >= (cutoffs or {}).get(key, cutoff)}
         _high_rank_scan_progress = None
         return result
 
-def _high_rank_inactive_rows(rows, cutoff):
+def _high_rank_inactive_rows(rows, cutoff, cutoffs=None):
     """Build an audit snapshot from successful scans + saved live sightings."""
     tracked = data.get("tupper_oc_activity", {})
     out = []
     for name, cat in rows:
         record = tracked.get(name.casefold(), {})
         seen = _activity_parse_datetime(record.get("last_active"))
-        if seen is not None and seen >= cutoff:
+        if seen is not None and seen >= (cutoffs or {}).get(name.casefold(), cutoff):
             continue
         owner_id = oc_owner_id(cat)
         owner_label = f"<@{owner_id}>" if owner_id and owner_id.isdigit() else oc_owner_name(cat)
@@ -17903,14 +17747,14 @@ def _high_rank_report_chunks(rows, now):
     heading = (
         f"<@&{MODERATOR_ROLE_ID}>\n"
         f"📋 **High/Mid-Rank OC Activity Check — {now:%B %d, %Y}**\n"
-        f"No Tupperbox post found for these OCs in the last **{HIGH_RANK_ACTIVITY_LOOKBACK_DAYS} days**. "
+        "No matching Tupperbox post was found within the applicable requirement (**14 days High Rank / 30 days Mid Rank**). "
         "Please check whether their players need a reminder or a hand with their RP commitments."
     )
     blocks = []
     for item in rows:
         last = _activity_parse_datetime(item.get("last_active"))
         last_text = f"<t:{int(last.timestamp())}:f> (<t:{int(last.timestamp())}:R>)" if last is not None else (
-            f"Not yet recorded; no matching post found in the last {HIGH_RANK_ACTIVITY_LOOKBACK_DAYS} days"
+            f"Not yet recorded; no matching post found in the last {_case_rank_days(item['rank'])} days"
         )
         blocks.append(
             f"**OC Name:** {item['name']}\n"
@@ -17995,19 +17839,22 @@ async def run_high_rank_activity_check(*, manual=False):
         audit_identity = _tupper_identity
         audit_generation = _gateway_activity_generation
         rows = _high_rank_player_cats()
-        cutoff = now - timedelta(days=HIGH_RANK_ACTIVITY_LOOKBACK_DAYS)
+        cutoffs = {name.casefold(): now - timedelta(days=_case_rank_days(cat.get("rank"))) for name, cat in rows}
+        cutoff = min(cutoffs.values(), default=now - timedelta(days=14))
         # Only search Discord for missing sightings; live Tupperbox messages
         # already provide durable timestamps for all other OCs.
         tracked = data.get("tupper_oc_activity", {})
         wanted = {
             name.casefold() for name, _ in rows
             if (_activity_parse_datetime((tracked.get(name.casefold()) or {}).get("last_active")) or
-                datetime.min.replace(tzinfo=TZ)) < cutoff
+                datetime.min.replace(tzinfo=TZ)) < cutoffs[name.casefold()]
         }
         # Previous *completed* audits of still-inactive OCs are reusable.
         # Their older history was already searched, so only newer messages
         # need to be scanned. New/renamed/alias-corrected OCs use 14 full days.
-        verified = data.get("tupper_oc_verified_inactive_through") or {}
+        window_days = data.get("tupper_oc_verified_window_days") or {}
+        verified = {key: value for key, value in (data.get("tupper_oc_verified_inactive_through") or {}).items()
+                    if key in cutoffs and int(window_days.get(key, 0)) >= (now-cutoffs[key]).days}
         # A complete earlier scan plus uninterrupted live Gateway tracking
         # covers the window without any Discord history calls. Manual checks
         # deliberately still search, and new names/aliases invalidate coverage.
@@ -18015,18 +17862,18 @@ async def run_high_rank_activity_check(*, manual=False):
             wanted = {key for key in wanted if not (
                 (previous := _activity_parse_datetime(verified.get(key))) is not None
                 and previous >= _gateway_activity_coverage_since
-                and previous > cutoff
+                and previous > cutoffs[key]
             )}
         per_cat_start = []
         for key in wanted:
             previous = _activity_parse_datetime(verified.get(key))
-            if not manual and previous is not None and previous > cutoff:
-                per_cat_start.append(max(cutoff, previous - timedelta(minutes=5)))
+            if not manual and previous is not None and previous > cutoffs[key]:
+                per_cat_start.append(max(cutoffs[key], previous - timedelta(minutes=5)))
             else:
-                per_cat_start.append(cutoff)
+                per_cat_start.append(cutoffs[key])
         search_after = min(per_cat_start) if per_cat_start else cutoff
         found = await _scan_high_rank_history(
-            guild, search_after, wanted, foreground=manual
+            guild, search_after, wanted, foreground=manual, cutoffs=cutoffs
         ) if wanted else {}
         # Only write history sightings if the entire required history scan
         # completed and the identity/Gateway evidence is still valid.
@@ -18041,7 +17888,9 @@ async def run_high_rank_activity_check(*, manual=False):
                 old_time = _activity_parse_datetime(old.get("last_active"))
                 if old_time is None or seen > old_time:
                     storage[key] = {"last_active": seen.isoformat(), "message_url": jump_url}
-            missing = _high_rank_inactive_rows(rows, cutoff)
+            if any(cutoffs[name.casefold()] != now - timedelta(days=_case_rank_days(cat.get("rank"))) for name, cat in rows):
+                raise BackgroundDiscordPaused("Rank requirement changed during scan; retry safely.")
+            missing = _high_rank_inactive_rows(rows, cutoff, cutoffs)
             # Checkpoint only cats that remained missing after the completed
             # scan; never checkpoint a found OC whose other channels may not
             # have been visited because the scan ended early.
@@ -18052,6 +17901,7 @@ async def run_high_rank_activity_check(*, manual=False):
                                      and _gateway_activity_coverage_since is not None
                                      and (_activity_parse_datetime(verified.get(key)) or datetime.min.replace(tzinfo=TZ)) >= _gateway_activity_coverage_since):
                     verified_storage[key] = now.isoformat()
+                    data.setdefault("tupper_oc_verified_window_days", {})[key] = _case_rank_days(item["rank"])
             report = {
                 "date": date_key,
                 "chunks": _high_rank_report_chunks(missing, now),
@@ -18059,13 +17909,14 @@ async def run_high_rank_activity_check(*, manual=False):
                 "message_ids": [],
             }
             data["high_rank_activity_pending_report"] = report
+            _case_queue_rank_rows(guild, missing, now)
             await save_data_async(data)
         delivered = await _deliver_high_rank_pending_report(report)
         if not delivered:
             return "Discord is temporarily unavailable. The report is saved and will be retried."
         if missing:
             return f"Checked {len(rows)} high/mid-rank OCs; reported {len(missing)} inactive OC(s) in the moderator thread."
-        return f"Checked {len(rows)} high/mid-rank OCs; everyone has an in-character post within 14 days."
+        return f"Checked {len(rows)} high/mid-rank OCs; everyone has an in-character post within their rank requirement."
 
 
 highrankactivity_group = app_commands.Group(
@@ -18441,6 +18292,10 @@ async def on_message(message: discord.Message):
     global _activity_tracking_dirty
     if message.guild is None or message.guild.id != GUILD_ID:
         return
+    try:
+        await _case_on_message(message)
+    except Exception as error:
+        log_error("Activity case reply checkpoint failed", error)
     if getattr(message, "webhook_id", None):
         # Tupperbox's Discord author is a webhook rather than the real member.
         # Use the saved OC ownership to credit the member's Wednesday activity
@@ -18656,6 +18511,7 @@ async def run_weekly_activity_audit():
                 "completed_at": None,
             }
             data["weekly_activity_mod_report"] = report
+            _case_queue_overall(guild, groups, now)
             # Save the snapshot before posting so a restart can resume the same
             # report rather than regenerate and re-ping its first section.
             _activity_tracking_dirty = True
@@ -19040,6 +18896,11 @@ async def activity_status(interaction: discord.Interaction, user_id: str):
 
             lines.append(f"• `{reminder_id}` — **{days} day(s)** — due **{due_text}**")
 
+    if is_moderator_or_above(interaction):
+        open_case = _case_open_for(cleaned_user_id)
+        if open_case:
+            lines.extend(["", "**Private activity case:**", _case_status_text(open_case)])
+        lines.append("Use `/activity history` for private case warning history.")
     await safe_respond(interaction,"\n".join(lines)[:1900], ephemeral=True)
 
 
@@ -19958,10 +19819,11 @@ async def dead(interaction: discord.Interaction, clan: app_commands.Choice[str],
 
     await safe_respond(interaction,"\n".join(lines)[:1900])
 
-@bot.tree.command(name="bothelp", description="View a list of member bot commands")
-async def bothelp(interaction: discord.Interaction):
-    view = CodyHelpView(interaction)
-    await safe_respond(interaction, view.content, ephemeral=True, view=view, allowed_mentions=discord.AllowedMentions.none())
+@bot.tree.command(name="bothelp", description="Find CODY commands by category")
+@app_commands.describe(category="Choose a topic, or leave blank for the interactive menu")
+@app_commands.autocomplete(category=_cody_category_autocomplete)
+async def bothelp(interaction: discord.Interaction, category: str = None):
+    await _cody_open_help(interaction, category)
 
 # ─────────────────────────────
 # RUN BOT
@@ -20481,7 +20343,7 @@ async def staffdashboard_command(interaction: discord.Interaction):
         vacancies.append(f'• {clan_name} — '+', '.join(openings))
     cooldown=max(0,int(_discord_unavailable_until-monotonic()))
     lines=['🔧 **Staff Dashboard — saved data only**', f'Discord: {"backoff active (approximately "+str(cooldown)+"s remaining)" if cooldown else "no active local backoff"}', f'Last rank audit: {data.get("last_high_rank_activity_audit_date") or "Not recorded"}', f'Last member audit: {data.get("last_weekly_activity_audit_date") or "Not recorded"}', f'Pending rank report: {"Yes" if data.get("high_rank_activity_pending_report") else "No"}', 'Rank activity below is a review queue, not proof of inactivity or a warning. No Discord histories were scanned.']
-    for title, items in [('Rank activity to review',review),('Missing OC links',missing),('Mentors needed',mentors),('Upcoming ceremonies',ceremonies),('Hiatuses ending in the next week',hiatus),('Rank vacancies (open slots)',vacancies)]:
+    for title, items in [('Private activity cases',[_case_status_text(c) for c in _case_records().values() if c.get('status')!='resolved']),('Rank activity to review',review),('Missing OC links',missing),('Mentors needed',mentors),('Upcoming ceremonies',ceremonies),('Hiatuses ending in the next week',hiatus),('Rank vacancies (open slots)',vacancies)]:
         lines += [f'\n**{title} ({len(items)})**',*(items or ['None currently.'])]
     await _dashboard_reply(interaction,'\n'.join(lines))
 
@@ -20496,7 +20358,7 @@ class CodyHelpView(discord.ui.View):
         lines=categories[category]
         pages=max(1,(len(lines)+7)//8)
         page=max(0,min(page,pages-1))
-        self.content=f'📘 **CODY Help Centre — {category}** ({page+1}/{pages})\n\n'+'\n'.join(lines[page*8:(page+1)*8])+'\n\n-# Select a category. Staff commands still require their normal permissions and channels.'
+        self.content=f'📘 **CODY Help Centre — {category}** ({page+1}/{pages})\n\n'+CODY_TOPIC_TIPS.get(category,'')+'\n\n'+'\n'.join(lines[page*8:(page+1)*8])+'\n\n-# Pick a topic or use Previous / Next. Commands still require their usual permissions and channels.'
         menu=discord.ui.Select(placeholder='Choose a help category', options=[discord.SelectOption(label=c, value=c, default=c==category) for c in categories])
         async def select(inter):
             view=CodyHelpView(inter,menu.values[0])
@@ -20536,21 +20398,55 @@ def _cody_help_categories(interaction):
         if access=='questforce' and not has_role_id(interaction, QUEST_FORCE_ROLE_ID):
             continue
         root=name.split()[0]
-        if access!='public':
-            category='Staff & specialist tools'
-        elif root in ('train','mentorlist','needsmentor','upcomingceremonies'):
-            category='Training & ceremonies'
-        elif root in ('hunt','feed','rollhelp'):
-            category='Hunting & feeding'
-        elif root=='quest':
-            category='Quests & rewards'
-        elif root in ('moon','timeline','weather','weatherreport','severeweather','gatheringreport','outsidergroup'):
-            category='World & lore'
-        else:
-            category='Getting started & RP'
-        result.setdefault(category,[]).append(f'`/{name}` — {command.description}')
-    order=['Getting started & RP','Hunting & feeding','Training & ceremonies','Quests & rewards','World & lore','Staff & specialist tools']
-    return {key:result[key] for key in order if result.get(key)} or {'Getting started & RP':['No commands available.']}
+        category=next((topic for topic, roots in CODY_TOPIC_ROOTS.items() if root in roots), 'Getting started')
+        # Detailed permission markers keep mixed public/staff topics readable.
+        suffix={'staff':' • Helper+','moderator':' • Moderator+','medical':' • Medical staff','plot':' • Plot staff','questforce':' • Quest manager'}.get(access,'')
+        result.setdefault(category,[]).append(f'`/{name}` — {command.description}{suffix}')
+    result.setdefault('Activity & Hiatuses', ['Reply directly in your private activity thread or contact a moderator if you need time away.'])
+    return {key:result[key] for key in CODY_TOPIC_ROOTS if result.get(key)} or {'Getting started':['No commands available.']}
+
+
+CODY_TOPIC_ROOTS = {
+    'Getting started': {'bothelp','botinfo','myocs','whattodo','question','cattinder'},
+    'Characters & Clans': {'cat','catinfo','clan','clanstatus','dead','npc','changeclan','outsidergroup'},
+    'Allegiances': {'allegiance','oclist','ocowner'},
+    'Hunting & Feeding': {'hunt','feed','feast','rollhelp'},
+    'Training & Ceremonies': {'train','mentor','mentorlist','needsmentor','upcomingceremonies'},
+    'Quests & Rewards': {'quest','resetquest','honour'},
+    'Health & Medical': {'injury','condition','medical'},
+    'Relationships & Family': {'relationship','addlitter'},
+    'World & Weather': {'moon','moontest','advancemoon','resetmoon','revertmoon','weather','weatherreport','setweather','severeweather','gatheringreport','prophecy','timeline'},
+    'Activity & Hiatuses': {'activity','highrankactivity','resolved','staffdashboard','hiatus','freezecat','freezeuser','frozenlist','membership'},
+    'Plot Management': {'plot'},
+}
+CODY_TOPIC_TIPS = {
+    'Getting started':'Start with `/myocs` to see your OCs, or `/whattodo` for RP ideas.',
+    'Characters & Clans':'Check `/catinfo` for one OC or `/clanstatus` for Clan needs. Staff can register or update records here.',
+    'Allegiances':'Use `/oclist` or `/ocowner` to find characters and their players. Staff can edit links and ownership.',
+    'Hunting & Feeding':'Use `/hunt` in a hunting territory. Normal prey adds one hunger level; large prey adds two.',
+    'Training & Ceremonies':'Regular apprentices need 3 completed training sessions and age 11+ moons for assessment. Staff record the assessment before using `/cat promote`.',
+    'Quests & Rewards':'Check `/quest progress` first. Genuine contributions can earn tokens to redeem for permanent perks.',
+    'Health & Medical':'Medical treatment commands belong in the medical command channel.',
+    'Relationships & Family':'Staff manage registered family links, mates and past relationships.',
+    'World & Weather':'Check `/moon` and `/severeweather active` for the current world state.',
+    'Activity & Hiatuses':'High Ranks: 14 days; Mid Ranks: 30 days. Private case notices give seven days to reply. Replies pause escalation; moderators can use `/resolved` in the case thread.',
+    'Plot Management':'Use approved plot channels and keep confidential plot information private.',
+}
+
+
+async def _cody_open_help(interaction, category=None):
+    categories = _cody_help_categories(interaction)
+    if category:
+        needle = category.strip().casefold()
+        matches = [key for key in categories if key.casefold()==needle]
+        if not matches:
+            matches = [key for key in categories if needle in key.casefold()]
+        if len(matches)!=1:
+            await safe_respond(interaction, 'Choose an available topic: '+', '.join(categories), ephemeral=True)
+            return
+        category=matches[0]
+    view=CodyHelpView(interaction, category)
+    await safe_respond(interaction, view.content, ephemeral=True, view=view, allowed_mentions=discord.AllowedMentions.none())
 
 
 CODY_HELP_ACCESS = {'activity cancel': 'staff',
@@ -20694,6 +20590,784 @@ CODY_HELP_ACCESS = {'activity cancel': 'staff',
  'train remove': 'staff',
  'upcomingceremonies': 'public',
  'whattodo': 'public'}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PRIVATE ACTIVITY SUPPORT CASES (no message-content intent required)
+# ─────────────────────────────────────────────────────────────────────────────
+ACTIVITY_CASE_CHANNEL_ID = 1587324588935610408
+ACTIVITY_CASE_RESPONSE_DAYS = 7
+ACTIVITY_CASE_RESOLVED_GRACE_DAYS = 30
+ACTIVITY_CASE_HIGH_RANKS = {"Leader", "Deputy", "Medicine Cat", "Medicine Cat Apprentice"}
+_activity_case_worker_lock = asyncio.Lock()
+_case_gateway_since = None  # A new READY means a new session; RESUMED keeps continuity.
+
+
+def _case_rank_days(rank):
+    return 14 if rank in ACTIVITY_CASE_HIGH_RANKS else 30
+
+
+def _case_now():
+    return datetime.now(TZ)
+
+
+def _case_stamp():
+    return _case_now().isoformat()
+
+
+def _case_deadline(days):
+    return (_case_now() + timedelta(days=days)).isoformat()
+
+
+def _case_records():
+    return data.setdefault("activity_cases", {})
+
+
+def _case_open_for(uid):
+    return next((c for c in _case_records().values()
+                 if c.get("user_id") == str(uid) and c.get("status") != "resolved"), None)
+
+
+def _case_exempt(member, uid, now=None):
+    now = now or _case_now()
+    hiatus = data.get("hiatuses", {}).get(str(uid), {})
+    until = _activity_parse_datetime(hiatus.get("end_date")) if isinstance(hiatus, dict) else None
+    return ((until is not None and until.date() >= now.date()) or
+            (member is not None and _activity_member_is_exempt(member)))
+
+
+def _case_event(case, action, **extra):
+    case.setdefault("history", []).append({"at": _case_stamp(), "action": action, **extra})
+
+
+def _case_new(uid):
+    number = int(data.get("next_activity_case_id", 1))
+    while f"AC{number:05d}" in _case_records():
+        number += 1
+    key = f"AC{number:05d}"
+    data["next_activity_case_id"] = number + 1
+    case = {"id": key, "user_id": str(uid), "created_at": _case_stamp(),
+            "status": "pending", "thread_id": None, "issues": {}, "history": [],
+            "notify_pending": False}
+    _case_records()[key] = case
+    _case_event(case, "opened")
+    return case
+
+
+def _case_issue_key(issue):
+    return issue["kind"] if issue["kind"] != "rank" else "oc:" + issue["name"].casefold()
+
+
+def _case_queue_issue(uid, issue, *, member=None, force=False):
+    """Called only under data_lock; never performs network I/O."""
+    uid = str(uid or "")
+    if not uid.isdigit() or _case_exempt(member, uid) or (member and member.bot):
+        return None
+    key = _case_issue_key(issue)
+    case = _case_open_for(uid)
+    existing = case["issues"].get(key) if case else None
+    if not existing and not force:
+        for prior in reversed(list(_case_records().values())):
+            if prior.get("user_id") != uid or prior.get("status") != "resolved":
+                continue
+            closed = _activity_parse_datetime(prior.get("resolved_at"))
+            if (key in prior.get("issues", {}) and closed and
+                    _case_now() < closed + timedelta(days=ACTIVITY_CASE_RESOLVED_GRACE_DAYS)):
+                return None
+    if case is None:
+        case = _case_new(uid)
+    existing = case["issues"].get(key)
+    if existing and existing.get("state") not in ("cleared",):
+        existing["last_audit_at"] = issue.get("last_audit_at", _case_stamp())
+        return case
+    # New issues on an existing case receive their own full seven-day period.
+    if existing:
+        case.setdefault("past_issues", []).append(copy.deepcopy(existing))
+    if case.get("thread_id"):
+        case["notify_pending"] = True
+    case["issues"][key] = {**issue, "state": "queued", "warnings": [], "due_at": None,
+                            "added_at": _case_stamp()}
+    _case_event(case, "issue_added", issue=key)
+    return case
+
+
+def _case_queue_rank_rows(guild, rows, now):
+    for row in rows:
+        cat = data.get("cats", {}).get(row["name"])
+        uid = oc_owner_id(cat) if cat else None
+        if not uid or not uid.isdigit():
+            continue  # existing staff report retains ownerless OCs
+        member = guild.get_member(int(uid))
+        if member is None or not _activity_member_is_monitored(member):
+            continue
+        _case_queue_issue(uid, {"kind": "rank", "name": row["name"],
+            "rank": row["rank"], "clan": row["clan"], "last_active": row.get("last_active"),
+            "threshold": _case_rank_days(row["rank"]), "last_audit_at": now.isoformat()}, member=member)
+
+
+def _case_queue_overall(guild, groups, now):
+    for entries in groups.values():
+        for row in entries:
+            member = guild.get_member(int(row["member_id"]))
+            if member is None or not _activity_member_is_monitored(member):
+                continue
+            _case_queue_issue(member.id, {"kind": "overall", "threshold": 30,
+                "inactive_days": row["inactive_days"], "last_audit_at": now.isoformat()}, member=member)
+
+
+def _case_issue_current(case, issue, member, now):
+    if not _activity_member_is_monitored(member):
+        return False
+    if issue["kind"] == "manual":
+        return True
+    if issue["kind"] == "overall":
+        last = _activity_last_seen_for_member(member, data.get("activity_tracking", {}).get(case["user_id"], {}), now)
+        return now - last >= timedelta(days=30)
+    name = resolve_cat_name_casefold(issue.get("name"))
+    cat = data.get("cats", {}).get(name) if name else None
+    if (not cat or cat_is_dead(cat) or cat.get("is_npc") or oc_owner_id(cat) != case["user_id"]
+            or cat.get("rank") != issue.get("rank") or cat.get("clan") != issue.get("clan")):
+        return False
+    seen = _activity_parse_datetime(data.get("tupper_oc_activity", {}).get(name.casefold(), {}).get("last_active"))
+    return seen is None or now - seen >= timedelta(days=_case_rank_days(cat["rank"]))
+
+
+def _case_issue_text(issue):
+    if issue["kind"] == "overall":
+        return "Overall server activity — no recorded activity in at least 30 days."
+    if issue["kind"] == "manual":
+        return "Staff requested a private activity check-in."
+    name = discord.utils.escape_markdown(discord.utils.escape_mentions(str(issue['name'])))
+    return f"{name} — {issue['clan']} {issue['rank']} ({issue['threshold']}-day RP requirement)"
+
+
+def _case_status_text(case):
+    due = [_activity_parse_datetime(i.get("due_at")) for i in case.get("issues", {}).values()
+           if i.get("state") in ("notice", "warning1", "warning2")]
+    due = [d for d in due if d is not None]
+    deadline = f" • next {discord_expiry_timestamp(min(due))}" if due and case["status"] == "awaiting" else ""
+    thread = f" • <#{case['thread_id']}>" if case.get("thread_id") else ""
+    warnings = sum(len(i.get("warnings", [])) for i in list(case.get("issues", {}).values()) + case.get("past_issues", []))
+    return f"`{case['id']}` • <@{case['user_id']}> • {case['status']} • {warnings} warning record(s){deadline}{thread}"
+
+
+def _case_warning_interval(issue):
+    return 14 if issue["kind"] == "rank" else 30
+
+
+def _case_mentions(uid=None, *, moderators=False):
+    return discord.AllowedMentions(everyone=False,
+        users=[discord.Object(id=int(uid))] if uid else False,
+        roles=[discord.Object(id=MODERATOR_ROLE_ID)] if moderators else False,
+        replied_user=False)
+
+
+async def _case_save():
+    # Caller is not holding data_lock.
+    async with data_lock:
+        await save_data_async(data)
+
+
+async def _case_parent(guild, member):
+    parent = bot.get_channel(ACTIVITY_CASE_CHANNEL_ID) or await bot.fetch_channel(ACTIVITY_CASE_CHANNEL_ID)
+    if (not isinstance(parent, discord.TextChannel) or parent.guild.id != GUILD_ID
+            or parent.type != discord.ChannelType.text):
+        raise RuntimeError("Activity support destination must be the configured server text channel.")
+    bp = parent.permissions_for(guild.me)
+    if not all(getattr(bp, p, False) for p in ("view_channel", "create_private_threads", "manage_threads", "send_messages_in_threads", "read_message_history")):
+        raise RuntimeError("CODY needs View Channel, Create Private Threads, Manage Threads, Send Messages in Threads and Read Message History.")
+    mp = parent.permissions_for(member)
+    if not (mp.view_channel and mp.send_messages_in_threads and mp.read_message_history):
+        raise RuntimeError("Affected member needs View Channel, Send Messages in Threads and Read Message History in activity support.")
+    role = guild.get_role(MODERATOR_ROLE_ID)
+    if role is None or not (parent.permissions_for(role).view_channel and parent.permissions_for(role).manage_threads):
+        raise RuntimeError("Grant the Moderator role View Channel and Manage Threads in activity support.")
+    # Discord administrators/server owner always have access. Other ordinary roles
+    # must not have Manage Threads here, because it bypasses private membership.
+    for m in guild.members:
+        if m.bot or m.guild_permissions.administrator or member_has_role_id(m, MODERATOR_ROLE_ID):
+            continue
+        if parent.permissions_for(m).manage_threads:
+            raise RuntimeError("A non-moderator has Manage Threads in activity support; fix privacy permissions first.")
+    return parent
+
+
+async def _case_get_thread(case, parent):
+    raw = case.get("thread_id")
+    if not raw:
+        return None
+    thread = bot.get_channel(int(raw)) or await bot.fetch_channel(int(raw))
+    if (not isinstance(thread, discord.Thread) or thread.parent_id != parent.id
+            or thread.type != discord.ChannelType.private_thread):
+        raise RuntimeError("Saved activity thread is not a private thread in the configured channel.")
+    if thread.invitable:
+        await thread.edit(invitable=False, reason="Private activity case")
+    return thread
+
+
+async def _case_create_thread(case, parent):
+    name = f"activity-{case['id'].lower()}"
+    if case.get("creating_thread"):
+        # Recover a create which succeeded before the process could save the ID.
+        matches = [t for t in await parent.guild.active_threads() if t.parent_id == parent.id and t.name == name and t.type == discord.ChannelType.private_thread and t.owner_id == bot.user.id]
+        if not matches:
+            async for t in parent.archived_threads(private=True, limit=100):
+                if t.name == name and t.owner_id == bot.user.id:
+                    matches.append(t)
+        if len(matches) != 1:
+            raise RuntimeError("Previous thread creation is uncertain. Moderator must verify the channel before /activity resume.")
+        thread = matches[0]
+    else:
+        case["creating_thread"] = True
+        await _case_save()
+        try:
+            thread = await parent.create_thread(name=name, type=discord.ChannelType.private_thread,
+                invitable=False, auto_archive_duration=1440, reason=f"Activity support {case['id']}")
+        except (discord.Forbidden, discord.NotFound):
+            # Definitive refusal: no thread was created.
+            case["creating_thread"] = False
+            await _case_save()
+            raise
+    case["thread_id"] = str(thread.id)
+    case["creating_thread"] = False
+    await _case_save()
+    return thread
+
+
+async def _case_notify(case, text=None):
+    channel = bot.get_channel(AUTO_ACTIVITY_STAFF_CHANNEL_ID) or await bot.fetch_channel(AUTO_ACTIVITY_STAFF_CHANNEL_ID)
+    if not channel or getattr(getattr(channel, "guild", None), "id", None) != GUILD_ID:
+        raise RuntimeError("Private moderator report channel is unavailable.")
+    revision = len(case.get("history", []))
+    status = case["status"]
+    await channel.send(f"<@&{MODERATOR_ROLE_ID}> **Activity support update**\n{_case_status_text(case)}\n" + (text or "Please review the private activity case."), allowed_mentions=_case_mentions(moderators=True))
+    if len(case.get("history", [])) == revision and case["status"] == status:
+        case["notify_pending"] = False
+    await _case_save()
+
+
+async def _case_mark_reply(case, message_id, created_at):
+    if case["status"] in ("resolved", "responded") or case.get("reply_message_id") == str(message_id):
+        return
+    case["reply_message_id"] = str(message_id)
+    case["last_reply_at"] = created_at.isoformat()
+    case["status"] = "responded"
+    case["notify_pending"] = True
+    _case_event(case, "member_replied", message_id=str(message_id))
+    await save_data_async(data)  # caller holds data_lock
+
+
+async def _case_on_message(message):
+    if getattr(message.author, "bot", False) or getattr(message, "webhook_id", None):
+        return
+    if getattr(message.channel, "parent_id", None) != ACTIVITY_CASE_CHANNEL_ID:
+        return
+    async with data_lock:
+        case = _case_open_for(message.author.id)
+        if case and case.get("thread_id") == str(message.channel.id):
+            # No message contents are read or stored.
+            await _case_mark_reply(case, message.id, _activity_parse_datetime(message.created_at) or _case_now())
+
+
+async def _case_check_thread_reply(case, thread):
+    """Before escalation, check the private thread itself, including offline replies."""
+    after = _activity_parse_datetime(case.get("response_since") or case.get("created_at"))
+    count = 0
+    async for msg in thread.history(limit=101, after=after, oldest_first=False):
+        count += 1
+        if str(msg.author.id) == case["user_id"] and not msg.author.bot and not getattr(msg, "webhook_id", None):
+            async with data_lock:
+                await _case_mark_reply(case, msg.id, _activity_parse_datetime(msg.created_at) or _case_now())
+            return True
+    if count > 100:
+        case["status"] = "review"
+        case["last_error"] = "More than 100 recent case messages; manual response review required."
+        case["notify_pending"] = True
+        await _case_save()
+        return True
+    return case["status"] not in ("pending", "awaiting")
+
+
+def _case_action_text(case, action, issues):
+    labels = {"notice": "Friendly activity check-in", "warning1": "First activity warning", "warning2": "Second activity warning", "review": "Moderator review required", "resume": "Activity check-in resumed"}
+    lines = [f"<@{case['user_id']}> **{labels[action]} — {case['id']}**", ""]
+    if action == "notice":
+        lines.append("Hiiii! 💕 I'm checking in on behalf of the Echostone moderation team. This is a friendly notice, NOT an official warning. My activity tracking can miss posts, so please let us know if you've been active or need a little time away.")
+    elif action == "resume":
+        lines.append("A moderator has reviewed this case and restarted the response period. Please reply within seven days if you need support or more time. Earlier warning records have not been changed.")
+    elif action == "review":
+        lines.append("We haven't received a response to the previous activity notices. The moderators will review this case before deciding on any further action. No automatic demotion or removal has been applied.")
+    else:
+        lines.append("We haven't received a response to the earlier check-in(s). This warning concerns activity, not misconduct. Please reply here if you need support, an extension, or believe the tracker missed your activity.")
+    lines.append("")
+    lines.extend("• " + _case_issue_text(issue) for issue in issues)
+    if action in ("notice", "resume"):
+        lines.append("\nPlease reply within **7 days**. Any reply pauses automatic warnings for moderator review.")
+    elif action != "review":
+        lines.append("\nAny reply pauses further automatic warnings. Staff make all final decisions.")
+        intervals = sorted({_case_warning_interval(i) for i in issues})
+        lines.append("Next follow-up: " + ("14 days for rank activity; 30 days for overall activity." if len(intervals)>1 else f"{intervals[0]} days if no reply."))
+    if any(i["kind"] == "rank" for i in issues):
+        lines.append("-# Rank activity warnings are not server disciplinary strikes.")
+    return "\n".join(lines)
+
+
+async def _case_deliver(case, thread, action, keys, *, reply_checked=False):
+    """Persist a delivery intent. On ambiguous failure, reconcile before retrying."""
+    pending = case.get("delivery")
+    if not pending:
+        pending = {"action": action, "keys": keys, "started_at": _case_stamp(),
+                   "token": str(len(case.get("history", []))) + "-" + str(int(_case_now().timestamp())), "attempted": False}
+        case["delivery"] = pending
+        await _case_save()
+    action, keys = pending["action"], pending["keys"]
+    marker = f"-# Activity record: {case['id']}/{pending['token']}"
+    delivered = None
+    if pending.get("attempted"):
+        after = _activity_parse_datetime(pending["started_at"]) - timedelta(seconds=5)
+        count = 0
+        async for msg in thread.history(limit=101, after=after, oldest_first=False):
+            count += 1
+            if msg.author.id == bot.user.id and marker in (msg.content or ""):
+                delivered = msg
+                break
+        if delivered is None and count > 100:
+            raise RuntimeError("Delivery could not be verified; moderator review required.")
+    if delivered is None:
+        if case["status"] not in ("pending", "awaiting"):
+            return
+        if pending.get("attempted") and action in ("warning1", "warning2", "review"):
+            # A prior attempt with no matching message could have been deleted;
+            # require human reconciliation rather than risk duplicate warnings.
+            case["status"] = "review"
+            case["last_error"] = "Uncertain warning delivery; moderator must reconcile the thread."
+            case["notify_pending"] = True
+            await _case_save()
+            return
+        if not reply_checked and (action not in ("notice", "resume") or case.get("response_since")) and await _case_check_thread_reply(case, thread):
+            return
+        if thread.archived:
+            await thread.edit(archived=False, reason="Activity support follow-up")
+        if case["status"] not in ("pending", "awaiting"):
+            return
+        pending["attempted"] = True
+        await _case_save()
+        if case["status"] not in ("pending", "awaiting"):
+            return
+        issues = [case["issues"][key] for key in keys]
+        guild = bot.get_guild(GUILD_ID)
+        member = guild.get_member(int(case["user_id"])) if guild else None
+        if member is None or _case_exempt(member, case["user_id"]) or any(not _case_issue_current(case, i, member, _case_now()) for i in issues):
+            case["delivery"] = None
+            case["notify_pending"] = True
+            await _case_save()
+            return
+        content = _case_action_text(case, action, issues)
+        # Each delivery is bounded to a small batch, including the tracking marker.
+        delivered = await thread.send(content + "\n" + marker, allowed_mentions=_case_mentions(case["user_id"]))
+    when = _activity_parse_datetime(delivered.created_at) or _case_now()
+    async with data_lock:
+        for key in keys:
+            issue = case["issues"][key]
+            if action != "resume":
+                issue["state"] = action
+            issue["last_notice_at"] = when.isoformat()
+            issue["due_at"] = None if action == "review" else (when + timedelta(days=7 if action in ("notice", "resume") else _case_warning_interval(issue))).isoformat()
+            if action in ("warning1", "warning2"):
+                issue.setdefault("warnings", []).append({"stage": action, "at": when.isoformat(), "message_id": str(delivered.id)})
+        _case_event(case, action, issues=list(keys), message_id=str(delivered.id))
+        if action == "notice" and not case.get("response_since"):
+            case["response_since"] = when.isoformat()
+        if action == "resume":
+            remaining = [i for i in case["issues"].values() if i.get("state") in ("notice", "warning1", "warning2") and i.get("due_at") is None]
+            case["resume_pending"] = bool(remaining)
+        if case["status"] in ("pending", "awaiting"):
+            case["status"] = "awaiting"
+        case["delivery"] = None
+        case["last_error"] = None
+        case["notify_pending"] = True
+        await save_data_async(data)
+
+
+async def _case_process(case, guild):
+    if case["status"] == "resolved":
+        if case.get("archive_pending"):
+            thread = bot.get_channel(int(case["thread_id"])) or await bot.fetch_channel(int(case["thread_id"]))
+            if not isinstance(thread, discord.Thread) or thread.parent_id != ACTIVITY_CASE_CHANNEL_ID or thread.type != discord.ChannelType.private_thread:
+                raise RuntimeError("Refusing to archive an unexpected channel.")
+            if not (thread.archived and thread.locked):
+                await thread.edit(archived=True, locked=True, reason="Activity case resolved")
+            case["archive_pending"] = False
+            await _case_save()
+        return
+    member = guild.get_member(int(case["user_id"]))
+    if member is None:
+        # A missing cache entry is not evidence of inactivity or departure.
+        case["status"] = "review"
+        case["last_error"] = "Member unavailable; verify membership."
+        case["notify_pending"] = True
+        await _case_save()
+    elif _case_exempt(member, case["user_id"]):
+        if case["status"] in ("pending", "awaiting"):
+            case["status"] = "hiatus"
+            _case_event(case, "hiatus_pause")
+            case["notify_pending"] = True
+            await _case_save()
+    elif case["status"] == "hiatus":
+        case["status"] = "review"
+        case["last_error"] = "Hiatus ended. Review and resume with a fresh notice, or resolve the case."
+        _case_event(case, "hiatus_ended")
+        case["notify_pending"] = True
+        await _case_save()
+    if case.get("notify_pending"):
+        await _case_notify(case, case.get("last_error"))
+    if case["status"] not in ("pending", "awaiting") or member is None:
+        return
+    now = _case_now()
+    # Revalidate using current tracker before delivering or escalating any issue.
+    changed = False
+    for key, issue in case["issues"].items():
+        if issue["state"] in ("queued", "notice", "warning1", "warning2") and not _case_issue_current(case, issue, member, now):
+            issue["state"] = "cleared"
+            issue["due_at"] = None
+            _case_event(case, "activity_or_rank_changed", issue=key)
+            changed = True
+    if changed:
+        case["notify_pending"] = True
+        await _case_save()
+    if not any(i["state"] in ("queued", "notice", "warning1", "warning2") for i in case["issues"].values()):
+        case["status"] = "review"
+        case["notify_pending"] = True
+        await _case_save()
+        return
+    pending = case.get("delivery")
+    if pending and any(case["issues"][k]["state"] == "cleared" for k in pending["keys"]):
+        case["status"] = "review"
+        case["last_error"] = "Activity changed during an unfinished delivery; check the thread before resuming."
+        case["notify_pending"] = True
+        await _case_save()
+        return
+    action, keys = None, []
+    if pending:
+        action, keys = pending["action"], pending["keys"]
+    elif case.get("resume_pending"):
+        keys = [k for k, i in case["issues"].items() if i["state"] in ("notice", "warning1", "warning2") and i.get("due_at") is None][:5]
+        if keys:
+            action = "resume"
+        else:
+            case["resume_pending"] = False
+            await _case_save()
+    if not pending and not action:
+        for candidate, state in (("notice", "queued"), ("warning1", "notice"), ("warning2", "warning1"), ("review", "warning2")):
+            keys = [k for k, i in case["issues"].items() if i["state"] == state and (state == "queued" or (_activity_parse_datetime(i.get("due_at")) or now + timedelta(days=1)) <= now)][:5]
+            if keys:
+                action = candidate
+                break
+    if not action:
+        return
+    parent = await _case_parent(guild, member)
+    thread = await _case_get_thread(case, parent)
+    if thread is None:
+        thread = await _case_create_thread(case, parent)
+    if not case.get("member_added"):
+        if thread.archived:
+            await thread.edit(archived=False, reason="Activity support invitation")
+        await thread.add_user(member)
+        case["member_added"] = True
+        await _case_save()
+    if case["status"] not in ("pending", "awaiting"):
+        return
+    if action in ("warning1", "warning2", "review") and (not pending or not pending.get("attempted")):
+        try:
+            await thread.fetch_member(member.id)
+        except discord.NotFound:
+            case["status"] = "review"
+            case["last_error"] = "Member is no longer in the private thread; staff must review access."
+            case["notify_pending"] = True
+            await _case_save()
+            return
+        if await _case_check_thread_reply(case, thread):
+            return
+        # A new gateway session may have missed RP posts. Never guess at
+        # rank inactivity after a gap or a Tupper alias change.
+        coverage = _case_gateway_since
+        for key in keys:
+            issue = case["issues"][key]
+            if issue["kind"] != "rank":
+                continue
+            checked = _activity_parse_datetime(data.get("tupper_oc_verified_inactive_through", {}).get(issue["name"].casefold()))
+            window = int(data.get("tupper_oc_verified_window_days", {}).get(issue["name"].casefold(), 0))
+            staff_checked = _activity_parse_datetime(issue.get("staff_verified_at"))
+            # A fresh successful rank audit or explicit moderator review can
+            # restore confidence after restarting the bot.
+            safe = coverage is not None and ((checked is not None and checked >= coverage and window >= issue["threshold"]) or (staff_checked is not None and staff_checked >= coverage))
+            if not safe:
+                case["status"] = "review"
+                case["last_error"] = "Rank activity evidence is stale or aliases changed; staff must verify before escalating."
+                case["notify_pending"] = True
+                await _case_save()
+                return
+    await _case_deliver(case, thread, action, keys, reply_checked=action in ("warning1", "warning2", "review") and (not pending or not pending.get("attempted")))
+    if action == "review" and all(i["state"] in ("review", "cleared") for i in case["issues"].values()) and case["status"] == "awaiting":
+        case["status"] = "review"
+        await _case_save()
+
+
+@tasks.loop(minutes=5)
+async def activity_case_scheduler():
+    if not discord_background_allowed() or _activity_case_worker_lock.locked():
+        return
+    guild = bot.get_guild(GUILD_ID)
+    if guild is None:
+        return
+    async with _activity_case_worker_lock:
+        processed = 0
+        now = _case_now()
+        for case in list(_case_records().values()):
+            if processed >= 3 or not discord_background_allowed():
+                break
+            retry = _activity_parse_datetime(case.get("retry_at"))
+            if retry and retry > now:
+                continue
+            if case["status"] == "resolved" and not case.get("archive_pending"):
+                continue
+            if case["status"] in ("review", "responded", "paused") and not case.get("notify_pending"):
+                continue
+            # Do not spend REST calls on waiting cases; saved data checks are cheap.
+            before = (case.get("status"), len(case.get("history", [])), bool(case.get("notify_pending")))
+            try:
+                await _case_process(case, guild)
+                after = (case.get("status"), len(case.get("history", [])), bool(case.get("notify_pending")))
+                if before != after:
+                    processed += 1
+            except Exception as error:
+                log_error(f"Activity case {case['id']} paused", error)
+                case["last_error"] = concise_error(error)
+                case["retry_at"] = (_case_now() + timedelta(minutes=30)).isoformat()
+                # Transient errors retry safely; permission/configuration/unknown
+                # creation errors require human review rather than sending publicly.
+                if isinstance(error, (discord.Forbidden, discord.NotFound, RuntimeError)) and not isinstance(error, BackgroundDiscordPaused):
+                    if case["status"] != "resolved":
+                        case["status"] = "review"
+                    case["notify_pending"] = True
+                try:
+                    await _case_save()
+                except Exception as save_error:
+                    log_error("Activity case checkpoint failed", save_error)
+                processed += 1
+                if discord_requests_paused():
+                    break
+
+
+@activity_case_scheduler.before_loop
+async def _before_activity_cases():
+    await bot.wait_until_ready()
+
+
+async def _case_command_check(interaction):
+    if not interaction.guild or interaction.guild.id != GUILD_ID or not is_moderator_or_above(interaction):
+        await safe_respond(interaction, "Moderator+ only.", ephemeral=True)
+        return False
+    channel = interaction.channel
+    if interaction.channel_id not in (COMMAND_CHANNEL_ID, ACTIVITY_CASE_CHANNEL_ID, AUTO_ACTIVITY_STAFF_CHANNEL_ID) and getattr(channel, "parent_id", None) != ACTIVITY_CASE_CHANNEL_ID:
+        await safe_respond(interaction, "Use this in the activity-support channel/thread or staff command channel.", ephemeral=True)
+        return False
+    await safe_defer(interaction, ephemeral=True)
+    return True
+
+
+def _case_find(interaction, case_id=None):
+    if case_id:
+        return _case_records().get(str(case_id).strip().upper())
+    return next((c for c in _case_records().values() if c.get("thread_id") == str(interaction.channel_id)), None)
+
+
+async def _case_select(interaction, case_id):
+    case = _case_find(interaction, case_id)
+    if case is None:
+        await _dashboard_reply(interaction, "No case found. Use the command in its private thread or specify its AC case ID.")
+    return case
+
+
+@bot.tree.command(name="resolved", description="Moderator+: resolve an activity case and cancel future warnings")
+@app_commands.describe(case_id="Optional case ID; omit inside the activity thread", reason="Optional staff resolution note")
+async def activity_case_resolved(interaction: discord.Interaction, case_id: str = None, reason: str = ""):
+    if not await _case_command_check(interaction):
+        return
+    async with _activity_case_worker_lock:
+        case = await _case_select(interaction, case_id)
+        if case is None:
+            return
+        if case["status"] == "resolved":
+            await _dashboard_reply(interaction, "This case is already resolved.")
+            return
+        async with data_lock:
+            case["status"] = "resolved"
+            case["resolved_at"] = _case_stamp()
+            case["resolved_by"] = str(interaction.user.id)
+            case["notify_pending"] = False
+            case["archive_pending"] = bool(case.get("thread_id"))
+            for issue in case["issues"].values():
+                issue["due_at"] = None
+            _case_event(case, "resolved", moderator=str(interaction.user.id), reason=reason[:500])
+            await save_data_async(data)
+        if case.get("thread_id"):
+            try:
+                thread = bot.get_channel(int(case["thread_id"])) or await bot.fetch_channel(int(case["thread_id"]))
+                if not isinstance(thread, discord.Thread) or thread.parent_id != ACTIVITY_CASE_CHANNEL_ID or thread.type != discord.ChannelType.private_thread:
+                    raise RuntimeError("Unexpected channel; cannot send resolution.")
+                if thread.archived:
+                    await thread.edit(archived=False, locked=False)
+                await thread.send("💗 This activity case has been resolved by a moderator. No further automatic warnings will be sent for it. Thank you for checking in!", allowed_mentions=discord.AllowedMentions.none())
+                await thread.edit(archived=True, locked=True, reason="Activity case resolved")
+                case["archive_pending"] = False
+                await _case_save()
+            except Exception as error:
+                log_error("Activity case resolved; archive pending", error)
+        await _dashboard_reply(interaction, f"{case['id']} resolved. Pending warnings cancelled; existing warning history retained. " + ("Thread archive will retry." if case.get("archive_pending") else ""))
+
+
+@activity_group.command(name="cases", description="Moderator+: view all open private activity cases")
+async def activity_cases_command(interaction: discord.Interaction):
+    if not await _case_command_check(interaction):
+        return
+    rows = [_case_status_text(c) for c in _case_records().values() if c["status"] != "resolved"]
+    await _dashboard_reply(interaction, "**Open activity cases**\n" + ("\n".join(rows) if rows else "None."))
+
+
+@activity_group.command(name="history", description="Moderator+: view saved activity notices and warnings for a member")
+async def activity_cases_history(interaction: discord.Interaction, member: discord.Member):
+    if not await _case_command_check(interaction):
+        return
+    lines = [f"**Activity case history for <@{member.id}>**"]
+    for c in _case_records().values():
+        if c["user_id"] != str(member.id):
+            continue
+        lines.append(_case_status_text(c))
+        for issue in list(c.get("past_issues", [])) + list(c["issues"].values()):
+            lines.append(f"• {_case_issue_text(issue)} — {issue['state']}")
+            for w in issue.get("warnings", []):
+                lines.append(f"  {w['stage']} — {discord_expiry_timestamp(w['at'])}")
+        for event in c.get("history", []):
+            note = discord.utils.escape_markdown(discord.utils.escape_mentions(str(event.get("reason") or "")))[:500]
+            by = f" • <@{event['moderator']}>" if event.get("moderator") else ""
+            lines.append(f"  {event['action']} — {discord_expiry_timestamp(event['at'])}{by}" + (f" — {note}" if note else ""))
+    await _dashboard_reply(interaction, "\n".join(lines) if len(lines)>1 else lines[0]+"\nNo saved cases.")
+
+
+@activity_group.command(name="open", description="Moderator+: open a private activity check-in for a member")
+async def activity_case_open(interaction: discord.Interaction, member: discord.Member):
+    if not await _case_command_check(interaction):
+        return
+    if not _activity_member_is_monitored(member) or _case_exempt(member, member.id):
+        await _dashboard_reply(interaction, "Member is exempt or not an active RP member; no case opened.")
+        return
+    async with data_lock:
+        existing = _case_open_for(member.id)
+        case = existing or _case_new(member.id)
+        if not existing:
+            case["issues"]["manual"] = {"kind":"manual", "state":"queued", "warnings":[], "added_at":_case_stamp(), "due_at":None}
+            _case_event(case,"manual_open",moderator=str(interaction.user.id))
+            await save_data_async(data)
+    await _dashboard_reply(interaction, f"{case['id']} {'already open' if existing else 'queued for private delivery'}. No timer starts until a notice is delivered.")
+
+
+@activity_group.command(name="pause", description="Moderator+: pause automatic warnings on a private activity case")
+async def activity_case_pause(interaction: discord.Interaction, case_id: str = None, reason: str = ""):
+    if not await _case_command_check(interaction):
+        return
+    async with _activity_case_worker_lock:
+        case = await _case_select(interaction, case_id)
+        if not case or case["status"] == "resolved":
+            return
+        case["status"] = "paused"
+        _case_event(case, "paused", moderator=str(interaction.user.id), reason=reason[:500])
+        await _case_save()
+    await _dashboard_reply(interaction, f"{case['id']} paused. No automatic warnings until resumed.")
+
+
+@activity_group.command(name="extend", description="Moderator+: extend the response deadline on a private activity case")
+async def activity_case_extend(interaction: discord.Interaction, days: app_commands.Range[int,1,90], case_id: str = None):
+    if not await _case_command_check(interaction):
+        return
+    async with _activity_case_worker_lock:
+        case = await _case_select(interaction, case_id)
+        if not case or case["status"] == "resolved":
+            return
+        now = _case_now()
+        pending = case.get("delivery")
+        if pending and pending.get("action") in ("warning1", "warning2", "review"):
+            if pending.get("attempted"):
+                case["status"] = "review"
+                case["last_error"] = "Uncertain previous warning delivery; review before resuming."
+                case["notify_pending"] = True
+            else:
+                case["delivery"] = None
+        for issue in case["issues"].values():
+            if issue.get("state") in ("notice", "warning1", "warning2"):
+                old = _activity_parse_datetime(issue.get("due_at")) or now
+                issue["due_at"] = (max(now,old)+timedelta(days=days)).isoformat()
+        _case_event(case,"extended",days=days,moderator=str(interaction.user.id))
+        await _case_save()
+    await _dashboard_reply(interaction,f"{case['id']} deadlines extended by {days} days. Paused cases remain paused.")
+
+
+@activity_group.command(name="resume", description="Moderator+: resume a reviewed case with a fresh seven-day response period")
+async def activity_case_resume(interaction: discord.Interaction, case_id: str = None):
+    if not await _case_command_check(interaction):
+        return
+    async with _activity_case_worker_lock:
+        case = await _case_select(interaction, case_id)
+        if not case or case["status"] == "resolved":
+            return
+        member = interaction.guild.get_member(int(case["user_id"]))
+        if member is None or _case_exempt(member, case["user_id"]):
+            await _dashboard_reply(interaction,"Member is unavailable or exempt; case remains paused.")
+            return
+        if case.get("creating_thread") and not case.get("thread_id"):
+            # Do not silently create another thread after an ambiguous network failure.
+            await _dashboard_reply(interaction,"Thread creation was uncertain. Resolve this case after checking the channel, then use /activity open if necessary.")
+            return
+        if case.get("delivery"):
+            await _dashboard_reply(interaction,"An unfinished delivery needs review. Resolve this case after checking its messages, rather than risking a duplicate warning.")
+            return
+        case["status"] = "awaiting" if case.get("thread_id") else "pending"
+        case["response_since"] = _case_stamp()
+        case["resume_pending"] = any(i.get("state") in ("notice", "warning1", "warning2") for i in case["issues"].values())
+        case["last_error"] = None
+        case["retry_at"] = None
+        for issue in case["issues"].values():
+            if issue["state"] in ("notice", "warning1", "warning2"):
+                issue["due_at"] = None  # Start only after the fresh notice is delivered.
+                issue["staff_verified_at"] = _case_stamp()  # explicit staff review
+        _case_event(case,"resumed",moderator=str(interaction.user.id))
+        await _case_save()
+    await _dashboard_reply(interaction,f"{case['id']} resumed. A fresh seven-day response period starts when CODY delivers the new notice.")
+
+
+@activity_group.command(name="reopen", description="Moderator+: open a new case linked to a previously resolved case")
+async def activity_case_reopen(interaction: discord.Interaction, case_id: str):
+    if not await _case_command_check(interaction):
+        return
+    async with data_lock:
+        old = _case_records().get(case_id.strip().upper())
+        if not old or old["status"] != "resolved":
+            await _dashboard_reply(interaction,"Select a resolved AC case ID.")
+            return
+        member = interaction.guild.get_member(int(old["user_id"]))
+        if member is None or _case_exempt(member,old["user_id"]) or not _activity_member_is_monitored(member):
+            await _dashboard_reply(interaction,"Member is unavailable or exempt.")
+            return
+        case = _case_open_for(old["user_id"])
+        if case is None:
+            case = _case_new(old["user_id"])
+            case["issues"]["manual"] = {"kind":"manual","state":"queued","warnings":[],"added_at":_case_stamp(),"due_at":None}
+            _case_event(case,"reopened_from",previous_case=old["id"],moderator=str(interaction.user.id))
+            await save_data_async(data)
+    await _dashboard_reply(interaction,f"{case['id']} queued. Previous case and warning history remain intact.")
+
+
+CODY_HELP_ACCESS.update({name: "moderator" for name in ("resolved", "activity cases", "activity history", "activity open", "activity pause", "activity extend", "activity resume", "activity reopen")})
+register_loop_error_handler("activity_case_scheduler", activity_case_scheduler)
 
 bot.tree.add_command(train_group)
 bot.tree.add_command(cat_group)
